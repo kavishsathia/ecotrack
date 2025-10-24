@@ -12,8 +12,10 @@ import logging
 import asyncio
 import aiohttp
 import base64
+import json
 from io import BytesIO
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
+from datetime import datetime, timedelta
 
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
 from telegram.ext import (
@@ -25,6 +27,7 @@ from telegram.ext import (
     ConversationHandler
 )
 from telegram.constants import ParseMode
+from openai import AsyncOpenAI
 
 # Load environment variables
 from dotenv import load_dotenv
@@ -42,16 +45,68 @@ BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 print(BOT_TOKEN)
 API_BASE_URL = os.getenv('LIFE_APP_API_URL', 'https://localhost:3000/api')
 BOT_SECRET = os.getenv('TELEGRAM_BOT_SECRET')
+OPENAI_API_KEY = os.getenv('OPENAI_API_KEY')
 
 # Conversation states
 WAITING_FOR_EVENT = 1
 WAITING_FOR_IMAGE = 2
 WAITING_FOR_DESCRIPTION = 3
 
+# Conversation history manager
+class ConversationHistoryManager:
+    """Manages conversation history for each user"""
+    def __init__(self, max_history_per_user=20, history_ttl_hours=24):
+        self.conversations = {}  # {user_id: [messages]}
+        self.last_activity = {}  # {user_id: timestamp}
+        self.max_history_per_user = max_history_per_user
+        self.history_ttl = timedelta(hours=history_ttl_hours)
+
+    def add_message(self, user_id: int, role: str, content: str):
+        """Add a message to user's conversation history"""
+        # Clean expired histories
+        self._cleanup_expired_histories()
+
+        if user_id not in self.conversations:
+            self.conversations[user_id] = []
+
+        self.conversations[user_id].append({
+            "role": role,
+            "content": content
+        })
+
+        # Keep only last N messages
+        if len(self.conversations[user_id]) > self.max_history_per_user:
+            self.conversations[user_id] = self.conversations[user_id][-self.max_history_per_user:]
+
+        self.last_activity[user_id] = datetime.now()
+
+    def get_history(self, user_id: int) -> List[Dict[str, str]]:
+        """Get conversation history for a user"""
+        return self.conversations.get(user_id, [])
+
+    def clear_history(self, user_id: int):
+        """Clear conversation history for a user"""
+        if user_id in self.conversations:
+            del self.conversations[user_id]
+        if user_id in self.last_activity:
+            del self.last_activity[user_id]
+
+    def _cleanup_expired_histories(self):
+        """Remove expired conversation histories"""
+        now = datetime.now()
+        expired_users = [
+            user_id for user_id, last_time in self.last_activity.items()
+            if now - last_time > self.history_ttl
+        ]
+        for user_id in expired_users:
+            self.clear_history(user_id)
+
 
 class LifeBot:
     def __init__(self):
         self.app = Application.builder().token(BOT_TOKEN).build()
+        self.openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+        self.conversation_history = ConversationHistoryManager()
         self.setup_handlers()
 
     def setup_handlers(self):
@@ -63,26 +118,11 @@ class LifeBot:
         self.app.add_handler(CommandHandler("link", self.link_command))
         self.app.add_handler(CommandHandler("status", self.status_command))
         self.app.add_handler(CommandHandler("products", self.products_command))
+        self.app.add_handler(CommandHandler("clear", self.clear_history_command))
 
-        # Conversation handler for lifecycle events
-        conv_handler = ConversationHandler(
-            entry_points=[
-                MessageHandler(filters.PHOTO, self.handle_photo),
-                MessageHandler(filters.TEXT & ~filters.COMMAND,
-                               self.handle_text_only)
-            ],
-            states={
-                WAITING_FOR_EVENT: [
-                    MessageHandler(filters.TEXT, self.process_lifecycle_event)
-                ],
-                WAITING_FOR_DESCRIPTION: [
-                    MessageHandler(filters.TEXT, self.process_lifecycle_event)
-                ]
-            },
-            fallbacks=[CommandHandler("cancel", self.cancel_command)]
-        )
-
-        self.app.add_handler(conv_handler)
+        # Message handlers - photos and text (conversational mode)
+        self.app.add_handler(MessageHandler(filters.PHOTO, self.handle_message_with_photo))
+        self.app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_conversational_message))
 
         # Error handler
         self.app.add_error_handler(self.error_handler)
@@ -90,30 +130,35 @@ class LifeBot:
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /start command"""
         user = update.effective_user
+        self.conversation_history.clear_history(user.id)
+
         welcome_message = f"""
 🌱 *Welcome to Life App Lifecycle Tracker!*
 
-Hi {user.first_name}! I help you track your product lifecycle events.
+Hi {user.first_name}! I'm your conversational assistant for tracking product lifecycle events.
 
 *What I can do:*
+💬 Have natural conversations about your products
 📸 Analyze product photos
-📝 Process lifecycle events (broken, repaired, sold, etc.)
+📝 Track lifecycle events (broken, repaired, sold, etc.)
 🔗 Connect with your Life app account
 📊 Track sustainability metrics
+❓ Answer questions about eco-friendly practices
 
 *To get started:*
 1. Link your account: /link
-2. Send me a photo of your product + description
-3. I'll automatically track the lifecycle event!
+2. Just chat with me naturally!
+3. Tell me about your products or ask questions
+4. I'll help track events automatically
 
 *Commands:*
-/help - Show this help message
+/help - Show help message
 /link - Link your Telegram to Life app
 /status - Check your account status
 /products - See your tracked products
-/cancel - Cancel current operation
+/clear - Clear conversation history
 
-Ready to start tracking? Send me a photo! 📸
+Ready to chat? Ask me anything or tell me about your products! 💚
         """
 
         await update.message.reply_text(
@@ -121,23 +166,30 @@ Ready to start tracking? Send me a photo! 📸
             parse_mode=ParseMode.MARKDOWN
         )
 
+        # Add welcome to conversation history
+        self.conversation_history.add_message(user.id, "assistant", welcome_message)
+
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /help command"""
         help_text = """
 🤖 *Life App Bot Help*
 
-*How to use:*
-1. Send a photo of your product with a description
-2. I'll identify the product and understand what happened
-3. The event gets recorded in your Life app!
+*I'm a conversational AI assistant!*
 
-*Example messages:*
-📸 + "My laptop is broken" → Records malfunction
-📸 + "Fixed my headphones" → Records repair
-📸 + "Sold my phone" → Records sale
-📸 + "This vacuum works great!" → Records positive update
+Just chat with me naturally - I can:
+💬 Answer questions about sustainability
+📸 Analyze product photos
+📝 Track lifecycle events automatically
+💡 Give tips on product care
+🌱 Help you live more eco-friendly
 
-*Supported events:*
+*Example conversations:*
+"My laptop is broken" → I'll detect and track it
+"How can I extend my phone's battery life?" → I'll give tips
+📸 + "Fixed my headphones" → Auto-tracked
+"What's the most eco-friendly way to dispose of batteries?" → I'll explain
+
+*Supported events (auto-detected):*
 🔴 Malfunction, broken, stopped working
 🔧 Repaired, fixed, serviced
 🛒 Purchased, bought, acquired
@@ -153,9 +205,9 @@ Ready to start tracking? Send me a photo! 📸
 /link - Link account
 /status - Account status
 /products - Your products
-/cancel - Cancel operation
+/clear - Clear conversation history
 
-Need help? Contact support in the Life app! 💚
+Just talk to me naturally - I'm here to help! 💚
         """
 
         await update.message.reply_text(
@@ -291,164 +343,271 @@ You haven't tracked any products in the Life app yet.
             parse_mode=ParseMode.MARKDOWN
         )
 
-    async def handle_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle photo messages - start lifecycle event processing"""
+    async def clear_history_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Clear conversation history"""
+        user = update.effective_user
+        self.conversation_history.clear_history(user.id)
         await update.message.reply_text(
-            "📸 Great! I see you've sent a photo. Now tell me what happened with this product:",
-            reply_markup=ReplyKeyboardMarkup([
-                ["🔴 Broken/Not Working", "🔧 Fixed/Repaired"],
-                ["🛒 Just Bought", "♻️ Recycled/Disposed"],
-                ["🎁 Sold/Gifted", "⬆️ Upgraded/Modified"],
-                ["🧽 Cleaned/Maintained", "✅ Working Great"],
-                ["📝 Custom Description"]
-            ], resize_keyboard=True, one_time_keyboard=True)
+            "🗑️ Conversation history cleared! Starting fresh. How can I help you?",
+            parse_mode=ParseMode.MARKDOWN
         )
 
-        # Store photo info in context
-        photo = update.message.photo[-1]  # Get highest resolution
-        context.user_data['photo_file_id'] = photo.file_id
-        context.user_data['photo_size'] = photo.file_size
+    async def handle_conversational_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle conversational text messages using OpenAI"""
+        user = update.effective_user
+        user_message = update.message.text
 
-        return WAITING_FOR_DESCRIPTION
+        # Add user message to history
+        self.conversation_history.add_message(user.id, "user", user_message)
 
-    async def handle_text_only(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle text-only messages"""
-        await update.message.reply_text(
-            "📝 I see you've described something. For better product identification, could you also send a photo?\n\n" +
-            "Or if you want to proceed with text only, I'll try to match based on your description:",
-            reply_markup=ReplyKeyboardMarkup([
-                ["📸 I'll send a photo", "📝 Continue with text only"]
-            ], resize_keyboard=True, one_time_keyboard=True)
-        )
+        # Check if OpenAI is available
+        if not self.openai_client:
+            await update.message.reply_text(
+                "⚠️ Conversational mode is not available. OpenAI API key not configured.\n" +
+                "Please set OPENAI_API_KEY in your environment variables."
+            )
+            return
 
-        context.user_data['text_description'] = update.message.text
-        return WAITING_FOR_EVENT
+        # Show typing indicator
+        await update.message.chat.send_action("typing")
 
-    async def process_lifecycle_event(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Process the lifecycle event with photo and description"""
+        try:
+            # Analyze message intent
+            intent_analysis = await self.analyze_message_intent(user.id, user_message)
+
+            # If it's a lifecycle event, process it accordingly
+            if intent_analysis.get('is_lifecycle_event', False) and intent_analysis.get('confidence', 0) > 0.7:
+                # Check if user is linked
+                telegram_id = str(user.id)
+                status_info = await self.check_user_status(telegram_id)
+
+                if status_info['linked']:
+                    # Process as lifecycle event
+                    await self.process_conversational_lifecycle_event(
+                        update, context, user_message, intent_analysis
+                    )
+                    return
+                else:
+                    # User not linked, inform them
+                    response = (
+                        "I detected you're trying to track a product event, but your account isn't linked yet. "
+                        "Use /link to connect your Life app account first!\n\n"
+                        "Meanwhile, I can still chat with you about eco-friendly practices and product care. "
+                        "What would you like to know?"
+                    )
+            else:
+                # Get conversational response from OpenAI
+                response = await self.get_ai_response(user.id, user_message)
+
+            # Add assistant response to history
+            self.conversation_history.add_message(user.id, "assistant", response)
+
+            # Send response
+            await update.message.reply_text(response, parse_mode=ParseMode.MARKDOWN)
+
+        except Exception as e:
+            logger.error(f"Error in conversational handler: {e}")
+            await update.message.reply_text(
+                "Sorry, I encountered an error. Please try again or use /help for assistance."
+            )
+
+    async def handle_message_with_photo(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle messages with photos in conversational context"""
         user = update.effective_user
         telegram_id = str(user.id)
+        caption = update.message.caption or "I sent you a photo"
 
-        # Get description from user
-        description = update.message.text
+        # Add to conversation history
+        self.conversation_history.add_message(
+            user.id, "user", f"[Photo] {caption}"
+        )
 
-        # Handle quick reply buttons
-        if description in ["🔴 Broken/Not Working", "🔧 Fixed/Repaired", "🛒 Just Bought",
-                           "♻️ Recycled/Disposed", "🎁 Sold/Gifted", "⬆️ Upgraded/Modified",
-                           "🧽 Cleaned/Maintained", "✅ Working Great"]:
-            # Convert emoji buttons to descriptive text
-            description_mapping = {
-                "🔴 Broken/Not Working": "This product is broken and not working properly",
-                "🔧 Fixed/Repaired": "I fixed and repaired this product, it's working now",
-                "🛒 Just Bought": "I just purchased this product",
-                "♻️ Recycled/Disposed": "I recycled or disposed of this product",
-                "🎁 Sold/Gifted": "I sold or gave away this product",
-                "⬆️ Upgraded/Modified": "I upgraded or modified this product",
-                "🧽 Cleaned/Maintained": "I cleaned and maintained this product",
-                "✅ Working Great": "This product is working great with no issues"
-            }
-            description = description_mapping.get(description, description)
-        elif description == "📝 Custom Description":
-            await update.message.reply_text(
-                "Please describe what happened with your product:",
-                reply_markup=ReplyKeyboardRemove()
+        # Check if user is linked
+        status_info = await self.check_user_status(telegram_id)
+
+        if not status_info['linked']:
+            response = (
+                "📸 I see you sent a photo! To track product lifecycle events, "
+                "you need to link your account first using /link.\n\n"
+                "Once linked, I can analyze your photos and track events automatically!"
             )
-            return WAITING_FOR_DESCRIPTION
-        elif description == "📸 I'll send a photo":
-            await update.message.reply_text(
-                "Perfect! Please send a photo of your product:",
-                reply_markup=ReplyKeyboardRemove()
-            )
-            return WAITING_FOR_IMAGE
-        elif description == "📝 Continue with text only":
-            description = context.user_data.get(
-                'text_description', description)
+            await update.message.reply_text(response)
+            return
 
         # Show processing message
         processing_msg = await update.message.reply_text(
-            "🔄 Processing your lifecycle event...\n" +
-            "• Analyzing content\n" +
-            "• Matching products\n" +
-            "• Creating lifecycle step",
-            reply_markup=ReplyKeyboardRemove()
+            "📸 Analyzing your photo and processing the event..."
         )
 
         try:
-            # Get photo data if available
-            image_data = None
-            if 'photo_file_id' in context.user_data:
-                image_data = await self.get_photo_data(
-                    context,
-                    context.user_data['photo_file_id']
-                )
+            # Get photo data
+            photo = update.message.photo[-1]
+            image_data = await self.get_photo_data(context, photo.file_id)
 
-            # Send to API
-            result = await self.send_to_api(telegram_id, description, image_data)
-
-            # Debug log the response
-            logger.info(f"API response: {result}")
+            # Process as lifecycle event
+            result = await self.send_to_api(telegram_id, caption, image_data)
 
             if result and result.get('success', False):
                 success_message = f"""
-✅ *Lifecycle Event Recorded!*
+✅ *Event Recorded!*
 
 *Product:* {result['matchedProduct']['name']}
 *Event:* {result['lifecycleStep']['title']}
-*Match Confidence:* {result['matchInfo']['confidence']}%
+*Confidence:* {result['matchInfo']['confidence']}%
 
 {result['matchInfo']['message']}
 
-*Description:* {result['lifecycleStep']['description']}
-
-🌱 Check your Life app dashboard to see the full timeline!
+💬 Feel free to ask me anything about this product or your sustainability journey!
                 """
+                await processing_msg.edit_text(
+                    success_message,
+                    parse_mode=ParseMode.MARKDOWN
+                )
 
-                try:
-                    await processing_msg.edit_text(
-                        success_message,
-                        parse_mode=ParseMode.MARKDOWN
-                    )
-                except Exception as edit_error:
-                    # If editing fails, send a new message instead
-                    logger.warning(f"Could not edit message: {edit_error}")
-                    await update.message.reply_text(
-                        success_message,
-                        parse_mode=ParseMode.MARKDOWN
-                    )
+                # Add to conversation history
+                self.conversation_history.add_message(user.id, "assistant", success_message)
             else:
                 error_message = f"❌ {result.get('message', result.get('error', 'Failed to process event'))}"
-                try:
-                    await processing_msg.edit_text(error_message)
-                except Exception as edit_error:
-                    # If editing fails, send a new message instead
-                    logger.warning(f"Could not edit message: {edit_error}")
-                    await update.message.reply_text(error_message)
+                await processing_msg.edit_text(error_message)
 
         except Exception as e:
-            logger.error(f"Error processing lifecycle event: {e}")
+            logger.error(f"Error processing photo: {e}")
             try:
                 await processing_msg.edit_text(
-                    "❌ Sorry, something went wrong processing your event. Please try again later."
+                    "❌ Sorry, I couldn't process your photo. Please try again."
                 )
-            except Exception as edit_error:
-                # If editing fails, send a new message instead
-                logger.warning(f"Could not edit message: {edit_error}")
+            except:
                 await update.message.reply_text(
-                    "❌ Sorry, something went wrong processing your event. Please try again later."
+                    "❌ Sorry, I couldn't process your photo. Please try again."
                 )
 
-        # Clear context data
-        context.user_data.clear()
-        return ConversationHandler.END
+    async def get_ai_response(self, user_id: int, user_message: str) -> str:
+        """Get conversational response from OpenAI"""
+        try:
+            # Get conversation history
+            history = self.conversation_history.get_history(user_id)
 
-    async def cancel_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Cancel current operation"""
-        context.user_data.clear()
-        await update.message.reply_text(
-            "❌ Operation cancelled. Send me a photo anytime to track a lifecycle event!",
-            reply_markup=ReplyKeyboardRemove()
+            # System prompt for the bot
+            system_prompt = """You are a friendly and knowledgeable assistant for the Life App,
+a sustainability-focused product lifecycle tracking application. Your role is to:
+
+1. Have natural, helpful conversations with users about their products
+2. Answer questions about eco-friendly practices, sustainability, and product care
+3. Help users understand product lifecycle tracking
+4. Provide tips on extending product lifespan
+5. Encourage sustainable consumption habits
+6. Be warm, supportive, and informative
+
+Keep responses concise (2-3 paragraphs max) and engaging. Use emojis occasionally to be friendly.
+If users mention product issues or events, acknowledge them conversationally and remind them
+that their events are being tracked in the Life app."""
+
+            # Build messages for OpenAI
+            messages = [{"role": "system", "content": system_prompt}]
+
+            # Add conversation history (last 10 messages to keep context manageable)
+            messages.extend(history[-10:])
+
+            # Get response from OpenAI
+            response = await self.openai_client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=messages,
+                max_tokens=500,
+                temperature=0.7,
+            )
+
+            return response.choices[0].message.content.strip()
+
+        except Exception as e:
+            logger.error(f"Error getting AI response: {e}")
+            return "I'm having trouble processing that right now. Could you try again?"
+
+    async def analyze_message_intent(self, user_id: int, user_message: str) -> Dict[str, Any]:
+        """Analyze if message indicates a lifecycle event"""
+        try:
+            analysis_prompt = f"""Analyze this user message and determine if it's describing a product lifecycle event.
+
+User message: "{user_message}"
+
+Respond with a JSON object containing:
+{{
+  "is_lifecycle_event": true/false,
+  "confidence": 0.0-1.0,
+  "event_type": "malfunction|repair|purchase|disposal|recycled|sold|gifted|upgrade|maintenance|working_well|null",
+  "product_mentioned": "product name or null"
+}}
+
+Lifecycle event indicators: broken, fixed, bought, sold, recycled, disposed, repaired, not working,
+malfunction, working well, upgraded, maintained, cleaned, etc.
+
+Only respond with the JSON object, no other text."""
+
+            response = await self.openai_client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[{"role": "user", "content": analysis_prompt}],
+                max_tokens=150,
+                temperature=0.3,
+            )
+
+            content = response.choices[0].message.content.strip()
+
+            # Extract JSON from response
+            json_match = content[content.find('{'):content.rfind('}')+1]
+            return json.loads(json_match)
+
+        except Exception as e:
+            logger.error(f"Error analyzing intent: {e}")
+            return {"is_lifecycle_event": False, "confidence": 0.0}
+
+    async def process_conversational_lifecycle_event(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        user_message: str,
+        intent_analysis: Dict[str, Any]
+    ):
+        """Process a lifecycle event detected from conversation"""
+        user = update.effective_user
+        telegram_id = str(user.id)
+
+        # Show processing message
+        processing_msg = await update.message.reply_text(
+            "🔄 I detected a lifecycle event! Let me record that for you..."
         )
-        return ConversationHandler.END
+
+        try:
+            # Send to API (without image)
+            result = await self.send_to_api(telegram_id, user_message, None)
+
+            if result and result.get('success', False):
+                success_message = f"""
+✅ *Event Recorded!*
+
+*Product:* {result['matchedProduct']['name']}
+*Event:* {result['lifecycleStep']['title']}
+*Confidence:* {result['matchInfo']['confidence']}%
+
+{result['matchInfo']['message']}
+
+💬 Is there anything else you'd like to know or track?
+                """
+                await processing_msg.edit_text(
+                    success_message,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+
+                # Add to conversation history
+                self.conversation_history.add_message(user.id, "assistant", success_message)
+            else:
+                error_message = f"❌ {result.get('message', result.get('error', 'Could not process the event'))}"
+                await processing_msg.edit_text(error_message)
+
+        except Exception as e:
+            logger.error(f"Error processing conversational lifecycle event: {e}")
+            await processing_msg.edit_text(
+                "❌ I had trouble recording that event. Could you try describing it differently?"
+            )
+
 
     async def get_photo_data(self, context: ContextTypes.DEFAULT_TYPE, file_id: str) -> Optional[str]:
         """Download photo and convert to base64"""

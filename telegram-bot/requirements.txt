@@ -4,3 +4,4 @@ python-dotenv==1.0.0
 Pillow==10.1.0
 aiohttp==3.9.1
 asyncio==3.4.3
+openai==1.54.3

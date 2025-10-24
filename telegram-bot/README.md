@@ -1,14 +1,17 @@
 # Life App Telegram Bot
 
-A Telegram bot that enables users to track product lifecycle events by sending photos and descriptions. The bot uses computer vision to identify products and automatically creates lifecycle steps in the Life app.
+A conversational AI-powered Telegram bot that enables users to track product lifecycle events through natural conversations. The bot uses OpenAI's GPT models for intelligent conversations and computer vision to identify products, automatically creating lifecycle steps in the Life app.
 
 ## Features
 
+- 💬 **Conversational AI**: Have natural conversations about products and sustainability using OpenAI
 - 📸 **Photo Analysis**: Identify products from images using computer vision
-- 🤖 **Natural Language Processing**: Understand lifecycle events from text descriptions
+- 🤖 **Intent Detection**: Automatically detect lifecycle events from natural conversation
 - 🔗 **Account Linking**: Connect Telegram users to Life app accounts
 - 📊 **Smart Matching**: Match products against user's tracking list using embeddings
 - 🎯 **Event Classification**: Automatically categorize events (malfunction, repair, disposal, etc.)
+- 🧠 **Conversation History**: Maintains context across multiple messages for natural dialogue
+- 💡 **Sustainability Tips**: Provides eco-friendly advice and product care tips
 
 ## Supported Lifecycle Events
 
@@ -48,6 +51,7 @@ Required environment variables:
 - `TELEGRAM_BOT_TOKEN`: Your bot token from BotFather
 - `TELEGRAM_BOT_SECRET`: Secret key for API authentication
 - `LIFE_APP_API_URL`: URL of your Life app API (default: http://localhost:3000/api)
+- `OPENAI_API_KEY`: Your OpenAI API key for conversational AI features
 
 ### 4. Run the Bot
 
@@ -62,20 +66,45 @@ python main.py
 - `/link` - Instructions for linking Telegram to Life app account
 - `/status` - Check account linking status
 - `/products` - View tracked products
-- `/cancel` - Cancel current operation
+- `/clear` - Clear conversation history and start fresh
 
 ## Usage Examples
 
-### Basic Usage
-1. Send a photo of your product
-2. Add a description of what happened
-3. Bot identifies the product and creates a lifecycle step
+### Conversational Mode
+The bot now supports natural conversations! Just chat normally:
 
-### Example Messages
-- 📸 + "My laptop is broken" → Records malfunction
-- 📸 + "Fixed my headphones" → Records repair  
-- 📸 + "Sold my phone" → Records sale
-- 📸 + "This vacuum works great!" → Records positive update
+**General Questions:**
+- "How can I extend my phone's battery life?" → Get sustainability tips
+- "What's the most eco-friendly way to recycle electronics?" → Get advice
+- "Tell me about sustainable shopping practices" → Learn about eco-friendly habits
+
+**Lifecycle Tracking (Auto-detected):**
+- "My laptop is broken" → Automatically detects and records malfunction
+- "I just fixed my headphones" → Detects and records repair
+- "I sold my phone yesterday" → Detects and records sale
+- "My vacuum cleaner is working great!" → Records positive update
+
+**With Photos:**
+- 📸 + "This is my new coffee maker" → Analyzes photo and tracks purchase
+- 📸 + "Screen is cracked" → Identifies product and records damage
+- 📸 + "After cleaning it looks brand new!" → Tracks maintenance event
+
+### Conversation Flow Example
+```
+You: Hi! I have a question about my laptop
+Bot: Hello! I'd be happy to help with your laptop. What would you like to know?
+
+You: It's been running slow lately
+Bot: I detected a performance issue! I'll record that for your laptop...
+     ✅ Event Recorded: Performance Issue - Your Laptop
+
+     To help with the slowness, here are some tips:
+     - Clear temporary files and cache
+     - Check for background applications...
+
+You: Thanks! How often should I clean it?
+Bot: Great question! For optimal performance, I recommend...
+```
 
 ## API Integration
 
@@ -99,15 +128,36 @@ Response includes:
 ## Architecture
 
 ```
-Telegram User → Bot → Computer Vision → Product Matching → Life App API → Database
+Telegram User → Bot → Conversational AI (OpenAI) → Intent Detection
+                ↓
+         Computer Vision → Product Matching → Life App API → Database
+                ↓
+         Conversation History Manager
 ```
 
-1. **Input Processing**: Receive photo + text from user
-2. **Image Analysis**: Use OpenAI Vision API to identify product
-3. **Product Matching**: Find best match from user's tracked products using embeddings
-4. **Event Classification**: Determine lifecycle event type from text
-5. **Database Update**: Create lifecycle step in Life app database
-6. **User Feedback**: Confirm event recording with match details
+1. **Input Processing**: Receive text/photo from user
+2. **Conversation Management**: Maintain context and history for each user
+3. **Intent Analysis**: Use OpenAI to detect if message is a lifecycle event or general query
+4. **Conditional Processing**:
+   - **General Conversation**: Generate helpful response using OpenAI GPT-4o-mini
+   - **Lifecycle Event**: Analyze with computer vision, match products, create lifecycle step
+5. **Image Analysis**: Use OpenAI Vision API to identify products (when photo provided)
+6. **Product Matching**: Find best match from user's tracked products using embeddings
+7. **Database Update**: Create lifecycle step in Life app database
+8. **User Feedback**: Conversational response with event confirmation and follow-up
+
+### Conversational AI Flow
+
+1. User sends message → Added to conversation history
+2. OpenAI analyzes intent (lifecycle event vs general query)
+3. If lifecycle event (confidence > 70%):
+   - Check if user is linked
+   - Process event through Life app API
+   - Return confirmation with conversational follow-up
+4. If general query:
+   - Generate response using GPT-4o-mini with conversation context
+   - Provide helpful information about sustainability/products
+   - Maintain natural dialogue flow
 
 ## Development
 
@@ -132,8 +182,23 @@ Recommended platforms:
 TELEGRAM_BOT_TOKEN=your_bot_token
 TELEGRAM_BOT_SECRET=your_secret_key
 LIFE_APP_API_URL=https://your-life-app.com/api
+OPENAI_API_KEY=your_openai_api_key
 ENVIRONMENT=production
 ```
+
+### Conversation History Management
+
+The bot maintains conversation history for each user with the following features:
+- **History Limit**: Keeps last 20 messages per user
+- **TTL**: Conversations expire after 24 hours of inactivity
+- **Context Window**: Uses last 10 messages for OpenAI API calls to manage token usage
+- **Privacy**: Each user's history is isolated and automatically cleaned
+
+### OpenAI Models Used
+
+- **GPT-4o-mini**: Main conversational model for natural dialogue (500 tokens max response)
+- **GPT-4o-mini**: Intent analysis for detecting lifecycle events (150 tokens max)
+- **GPT-4o**: Vision API for product identification from photos (existing feature)
 
 ## Security
 
